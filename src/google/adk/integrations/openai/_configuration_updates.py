@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Replay OpenAI configuration changes at the input events that introduced them."""
+"""Replay OpenAI settings changes and tool additions where they took effect."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ _FIELDS = {
 
 @dataclass
 class ConfigurationHistory:
-  """Settings updates to insert into this request and save after success."""
+  """Settings and tool updates to insert into this request and save after success."""
 
   context: InvocationContext
   metadata: dict[str, Any]
@@ -51,16 +51,16 @@ class ConfigurationHistory:
   # messages in this call.
   updates_before_content: dict[int, list[dict]] = field(default_factory=dict)
   content_ids_to_skip: set[int] = field(default_factory=set)
-  update: Event | None = None
+  updates: list[Event] = field(default_factory=list)
 
   async def commit(self, response: LlmResponse) -> None:
-    """Save the update and attach its settings records after API success."""
+    """Save new updates and attach their history records after API success."""
     # Save after success, then replay before the associated input event.
     if response.error_code or not response.interaction_id:
       return
-    if self.update is not None:
+    for update in self.updates:
       await self.context.session_service.append_event(
-          session=self.context.session, event=self.update
+          session=self.context.session, event=update
       )
     response.custom_metadata = {
         **(response.custom_metadata or {}),
@@ -71,11 +71,11 @@ class ConfigurationHistory:
 def prepare_configuration_history(
     request: LlmRequest, api_kwargs: dict[str, Any], *, implicit_summary: bool
 ) -> ConfigurationHistory | None:
-  """Prepare configuration updates for this model call.
+  """Prepare configuration updates and tool additions for this model call.
 
   Read the original and active settings from the session. Compare the
   requested settings with the active settings, then restore the original
-  top-level effort and format in api_kwargs.
+  top-level effort, format, and tools in api_kwargs.
 
   Args:
     request: The messages and settings ADK prepared for this call.
@@ -153,6 +153,12 @@ def prepare_configuration_history(
   requested_settings = {
       key: api_kwargs[key] for key in _FIELDS if api_kwargs.get(key) is not None
   }
+  requested_tools = api_kwargs.get('tools') or []
+  # None records an omitted tools parameter; older sessions have no tools key.
+  if isinstance(requested_tools, list) and all(
+      tool.get('type') == 'function' for tool in requested_tools
+  ):
+    requested_settings['tools'] = api_kwargs.get('tools')
   if parent is None:
     # Do not infer a baseline from an external response ID or incomplete history.
     if (
@@ -182,9 +188,14 @@ def prepare_configuration_history(
   baseline = initial['baseline']
   history = ConfigurationHistory(context, {'root': baseline_event_id})
   active_update_event_ids = {}
+  tool_update_event_ids = []
   if parent_id:
     active_update_event_ids.update(previous.get('active', {}))
-    if any(ref not in records for ref in active_update_event_ids.values()):
+    tool_update_event_ids.extend(previous.get('tool_updates', []))
+    if any(
+        ref not in records
+        for ref in [*active_update_event_ids.values(), *tool_update_event_ids]
+    ):
       return None
     # Only the new turn (or new tool results) belongs after this parent.
     past_parent = False
@@ -213,6 +224,29 @@ def prepare_configuration_history(
         active_update_event_ids.update(
             {key: event_id for key in _FIELDS if key in item}
         )
+        if item['type'] == 'additional_tools':
+          tool_update_event_ids.append(event_id)
+
+  new_tools = []
+  if 'tools' in baseline:
+    active_tools = {tool['name']: tool for tool in baseline['tools'] or []}
+    for event_id in tool_update_event_ids:
+      active_tools.update(
+          {tool['name']: tool for tool in records[event_id]['item']['tools']}
+      )
+    # Only additions are managed here. Removals and changed definitions keep
+    # the existing request path until allowed_tools support is added.
+    if 'tools' not in requested_settings:
+      return None
+    requested_by_name = {tool['name']: tool for tool in requested_tools}
+    if any(
+        requested_by_name.get(name) != tool
+        for name, tool in active_tools.items()
+    ):
+      return None
+    new_tools = [
+        tool for tool in requested_tools if tool['name'] not in active_tools
+    ]
 
   change = {}
   for key, (name, default) in _FIELDS.items():
@@ -224,7 +258,7 @@ def prepare_configuration_history(
     if requested != active:
       change[key] = {name: requested}
 
-  if change:
+  if change or new_tools:
     # Keep caller-supplied histories and formats the update item cannot express
     # on their existing path. Only add an update at a fresh input boundary.
     if (
@@ -239,25 +273,37 @@ def prepare_configuration_history(
         )
     ):
       return None
-    item = {'type': 'configuration_update', **change}
-    history.updates_before_content.setdefault(
-        content_ids_by_event_id[update_before_event_id], []
-    ).append(item)
-    history.update = Event(
-        author=context.agent.name,
-        invocation_id=context.invocation_id,
-        branch=context.branch,
-        isolation_scope=context.isolation_scope,
-        custom_metadata={
-            _KEY: {
-                'root': baseline_event_id,
-                'before': update_before_event_id,
-                'item': item,
-            }
-        },
-    )
-    active_update_event_ids.update({key: history.update.id for key in change})
+    items = [{'type': 'configuration_update', **change}] if change else []
+    if new_tools:
+      items.append(
+          {'type': 'additional_tools', 'role': 'developer', 'tools': new_tools}
+      )
+    for item in items:
+      history.updates_before_content.setdefault(
+          content_ids_by_event_id[update_before_event_id], []
+      ).append(item)
+      update = Event(
+          author=context.agent.name,
+          invocation_id=context.invocation_id,
+          branch=context.branch,
+          isolation_scope=context.isolation_scope,
+          custom_metadata={
+              _KEY: {
+                  'root': baseline_event_id,
+                  'before': update_before_event_id,
+                  'item': item,
+              }
+          },
+      )
+      history.updates.append(update)
+      active_update_event_ids.update(
+          {key: update.id for key in _FIELDS if key in item}
+      )
+      if item['type'] == 'additional_tools':
+        tool_update_event_ids.append(update.id)
   history.metadata['active'] = active_update_event_ids
+  if tool_update_event_ids:
+    history.metadata['tool_updates'] = tool_update_event_ids
   _restore_baseline(api_kwargs, baseline, implicit_summary)
   return history
 
@@ -265,7 +311,12 @@ def prepare_configuration_history(
 def _restore_baseline(
     api_kwargs: dict, baseline: dict, implicit_summary: bool
 ) -> None:
-  """Restore original top-level effort and format, including omitted fields."""
+  """Restore original top-level effort, format, and tools, including omissions."""
+  if 'tools' in baseline:
+    if baseline['tools'] is None:
+      api_kwargs.pop('tools', None)
+    else:
+      api_kwargs['tools'] = deepcopy(baseline['tools'])
   # Restore only update-managed fields. Independently configured options such
   # as text verbosity or a reasoning summary still belong to the caller.
   for key, (name, _) in _FIELDS.items():

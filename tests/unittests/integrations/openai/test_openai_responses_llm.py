@@ -45,6 +45,7 @@ from google.adk.integrations.openai._openai_responses_llm import AzureOpenAIResp
 from google.adk.integrations.openai._openai_responses_llm import OpenAIResponsesLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.runners import InMemoryRunner
+from google.adk.tools import FunctionTool
 from google.adk.utils._schema_utils import enforce_strict_openai_schema
 from openai import AsyncOpenAI
 from openai.types.responses import EasyInputMessageParam
@@ -2061,3 +2062,86 @@ async def test_configuration_updates_preserve_reasoning_and_schema(
       message('Go deeper'),
   ]
   assert third['input'] == [*second['input'], answer, less, message('Continue')]
+
+
+@pytest.mark.asyncio
+async def test_additional_tools_preserve_original_tools_and_replay():
+  """A tool added on turn two is replayed on turn three without changing tools."""
+
+  def read_document() -> str:
+    """Read a document."""
+    return 'Document'
+
+  def search_documents() -> str:
+    """Search documents."""
+    return 'Results'
+
+  def configure(callback_context, llm_request):
+    if callback_context.user_content.parts[0].text == 'Search':
+      callback_context.state['search_enabled'] = True
+    if callback_context.state.get('search_enabled'):
+      llm_request.append_tools([FunctionTool(search_documents)])
+
+  messages = ['Read', 'Search', 'Continue']
+  responses = mock.AsyncMock()
+  responses.create.side_effect = [
+      {
+          'id': f'resp_{i}',
+          'status': 'completed',
+          'output': [{
+              'type': 'message',
+              'content': [{'type': 'output_text', 'text': 'OK'}],
+          }],
+      }
+      for i in range(len(messages))
+  ]
+  client = mock.Mock(
+      spec=AsyncOpenAI,
+      responses=responses,
+      base_url='https://api.openai.com/v1/',
+  )
+  agent = Agent(
+      name='reader',
+      model=OpenAIResponsesLlm(model='gpt-6-astra', client=client),
+      tools=[read_document],
+      before_model_callback=configure,
+  )
+  async with InMemoryRunner(agent=agent) as runner:
+    await runner.run_debug(messages, quiet=True)
+
+  first, second, third = [
+      call.kwargs for call in responses.create.await_args_list
+  ]
+  assert [tool['name'] for tool in first['tools']] == ['read_document']
+  assert second['tools'] == third['tools'] == first['tools']
+
+  def message(text):
+    return {
+        'type': 'message',
+        'role': 'user',
+        'content': [{'type': 'input_text', 'text': text}],
+    }
+
+  addition = {
+      'type': 'additional_tools',
+      'role': 'developer',
+      'tools': [{
+          'type': 'function',
+          'name': 'search_documents',
+          'description': 'Search documents.',
+          'parameters': {
+              'type': 'object',
+              'properties': {},
+          },
+          'strict': False,
+      }],
+  }
+  answer = {'type': 'message', 'role': 'assistant', 'content': 'OK'}
+  assert first['input'] == [message('Read')]
+  assert second['input'] == [
+      *first['input'],
+      answer,
+      addition,
+      message('Search'),
+  ]
+  assert third['input'] == [*second['input'], answer, message('Continue')]
