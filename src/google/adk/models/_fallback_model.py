@@ -70,7 +70,8 @@ a private attribute added later could hold a lock or a session just as easily.
 """
 
 _UNSNAPSHOTTED_PRIVATE: tuple[str, ...] = (
-    '_event_history',  # Read-only access to the current session and source events.
+    # Read-only access to the current session and source events.
+    '_get_history_context',
 )
 """The private attributes of ``LlmRequest`` a rollback deliberately leaves.
 

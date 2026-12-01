@@ -43,16 +43,19 @@ _FIELDS = {
 
 @dataclass
 class ConfigurationHistory:
-  """The changes to replay and commit for one SDK call."""
+  """Settings updates to insert into this request and save after success."""
 
   context: InvocationContext
   metadata: dict[str, Any]
-  # Keys identify copied Content objects only for the lifetime of this call.
-  before: dict[int, list[dict]] = field(default_factory=dict)
-  skip: set[int] = field(default_factory=set)
+  # Saved records use event IDs. These keys are Python object IDs for
+  # messages in this call.
+  updates_before_content: dict[int, list[dict]] = field(default_factory=dict)
+  content_ids_to_skip: set[int] = field(default_factory=set)
   update: Event | None = None
 
   async def commit(self, response: LlmResponse) -> None:
+    """Save the update and attach its settings records after API success."""
+    # Save after success, then replay before the associated input event.
     if response.error_code or not response.interaction_id:
       return
     if self.update is not None:
@@ -66,34 +69,50 @@ class ConfigurationHistory:
 
 
 def prepare_configuration_history(
-    request: LlmRequest, kwargs: dict[str, Any], *, implicit_summary: bool
+    request: LlmRequest, api_kwargs: dict[str, Any], *, implicit_summary: bool
 ) -> ConfigurationHistory | None:
-  """Keep the first request's prefix and convert subsequent changes to items."""
-  if request._event_history is None:
+  """Prepare configuration updates for this model call.
+
+  Read the original and active settings from the session. Compare the
+  requested settings with the active settings, then restore the original
+  top-level effort and format in api_kwargs.
+
+  Args:
+    request: The messages and settings ADK prepared for this call.
+    api_kwargs: OpenAI API arguments, modified to preserve original settings.
+    implicit_summary: Whether ADK supplies the reasoning summary default.
+
+  Returns:
+    Updates to replay and records to save after API success, or None when
+    this request cannot use automatic updates.
+  """
+  if request._get_history_context is None:
     return None
-  model = kwargs['model']
-  reasoning = kwargs.get('reasoning') or {}
+  model = api_kwargs['model']
+  reasoning = api_kwargs.get('reasoning') or {}
   if (
       not re.fullmatch(
           r'gpt-6(?:-(?:astra|sol|luna)|\.1-sol)(?:-\d{4}-\d{2}-\d{2})?', model
       )
       or reasoning.get('mode', 'standard') != 'standard'
-      or kwargs.get('truncation') == 'auto'
-      or kwargs.get('context_management')
-      or (kwargs.get('multi_agent') or {}).get('enabled')
-      or kwargs.get('conversation')
-      or kwargs.get('extra_body')
-      or 'input' in kwargs
+      or api_kwargs.get('truncation') == 'auto'
+      or api_kwargs.get('context_management')
+      or (api_kwargs.get('multi_agent') or {}).get('enabled')
+      or api_kwargs.get('conversation')
+      or api_kwargs.get('extra_body')
+      or 'input' in api_kwargs
   ):
     return None
 
-  context, contents = request._event_history()
+  context, content_by_event_id = request._get_history_context()
   events = _apply_rewinds(context.session.events)
-  # Resolve anchors against the selected, copied Content objects. A callback
-  # may have removed or replaced one since the history builder ran.
+  # Match saved event IDs to messages still included in this request.
+  # A callback may have removed or replaced a message after history was built.
   selected = {id(content) for content in request.contents}
-  visible = {
-      key: id(value) for key, value in contents.items() if id(value) in selected
+  content_ids_by_event_id = {
+      key: id(value)
+      for key, value in content_by_event_id.items()
+      if id(value) in selected
   }
   owned = [
       e
@@ -107,7 +126,7 @@ def prepare_configuration_history(
       for e in owned
       if e.custom_metadata and isinstance(e.custom_metadata.get(_KEY), dict)
   }
-  parent_id = kwargs.get('previous_response_id')
+  parent_id = api_kwargs.get('previous_response_id')
   parent = next(
       (
           event
@@ -116,77 +135,92 @@ def prepare_configuration_history(
           and (
               event.interaction_id == parent_id
               if parent_id
-              else event.id in visible
+              else event.id in content_ids_by_event_id
           )
       ),
       None,
   )
-  anchor = next(
+  update_before_event_id = next(
       (
           e.id
           for e in reversed(events)
-          if e.id in visible
+          if e.id in content_ids_by_event_id
           and e.invocation_id == context.invocation_id
           and (e.author == 'user' or e.get_function_responses())
       ),
       None,
   )
-  desired = {key: kwargs[key] for key in _FIELDS if kwargs.get(key) is not None}
+  requested_settings = {
+      key: api_kwargs[key] for key in _FIELDS if api_kwargs.get(key) is not None
+  }
   if parent is None:
     # Do not infer a baseline from an external response ID or incomplete history.
-    if parent_id or not anchor or len(visible) != 1:
+    if (
+        parent_id
+        or not update_before_event_id
+        or len(content_ids_by_event_id) != 1
+    ):
       return None
     return ConfigurationHistory(
         context,
-        {'baseline': deepcopy(desired), 'before': anchor, 'model': model},
+        {
+            'baseline': deepcopy(requested_settings),
+            'before': update_before_event_id,
+            'model': model,
+        },
     )
 
   # Responses point to the first response (the baseline) and to the last
   # update for each active field. Large schemas are stored only when changed.
   previous = records.get(parent.id, {})
-  root = previous.get('root', parent.id)
-  initial = records.get(root, {})
+  baseline_event_id = previous.get('root', parent.id)
+  initial = records.get(baseline_event_id, {})
   if initial.get('model') != model or (
-      not parent_id and initial['before'] not in visible
+      not parent_id and initial['before'] not in content_ids_by_event_id
   ):
     return None
   baseline = initial['baseline']
-  history = ConfigurationHistory(context, {'root': root})
-  active_refs = {}
+  history = ConfigurationHistory(context, {'root': baseline_event_id})
+  active_update_event_ids = {}
   if parent_id:
-    active_refs.update(previous.get('active', {}))
-    if any(ref not in records for ref in active_refs.values()):
+    active_update_event_ids.update(previous.get('active', {}))
+    if any(ref not in records for ref in active_update_event_ids.values()):
       return None
     # Only the new turn (or new tool results) belongs after this parent.
     past_parent = False
     for event in events:
-      if event.id in visible and (
+      if event.id in content_ids_by_event_id and (
           not past_parent or event.invocation_id != context.invocation_id
       ):
-        history.skip.add(visible[event.id])
+        history.content_ids_to_skip.add(content_ids_by_event_id[event.id])
       if event.id == parent.id:
         past_parent = True
   else:
-    by_anchor = {}
+    updates_by_content_id = {}
     for event_id, record in records.items():
       if (
           'item' in record
-          and record.get('root') == root
-          and record['before'] in visible
+          and record.get('root') == baseline_event_id
+          and record['before'] in content_ids_by_event_id
       ):
-        by_anchor.setdefault(visible[record['before']], []).append(event_id)
+        updates_by_content_id.setdefault(
+            content_ids_by_event_id[record['before']], []
+        ).append(event_id)
     for content in request.contents:
-      for event_id in by_anchor.get(id(content), ()):
+      for event_id in updates_by_content_id.get(id(content), ()):
         item = records[event_id]['item']
-        history.before.setdefault(id(content), []).append(item)
-        active_refs.update({key: event_id for key in _FIELDS if key in item})
+        history.updates_before_content.setdefault(id(content), []).append(item)
+        active_update_event_ids.update(
+            {key: event_id for key in _FIELDS if key in item}
+        )
 
   change = {}
   for key, (name, default) in _FIELDS.items():
     active = (baseline.get(key) or {}).get(name, default)
-    if key in active_refs:
-      active = records[active_refs[key]]['item'][key][name]
-    requested = (desired.get(key) or {}).get(name, default)
+    if key in active_update_event_ids:
+      active = records[active_update_event_ids[key]]['item'][key][name]
+    # An omitted setting uses the default for this call.
+    requested = (requested_settings.get(key) or {}).get(name, default)
     if requested != active:
       change[key] = {name: requested}
 
@@ -194,9 +228,11 @@ def prepare_configuration_history(
     # Keep caller-supplied histories and formats the update item cannot express
     # on their existing path. Only add an update at a fresh input boundary.
     if (
-        not anchor
-        or visible[anchor] != id(request.contents[-1])
-        or visible[anchor] in history.skip
+        not update_before_event_id
+        or content_ids_by_event_id[update_before_event_id]
+        != id(request.contents[-1])
+        or content_ids_by_event_id[update_before_event_id]
+        in history.content_ids_to_skip
         or (
             'text' in change
             and change['text']['format']['type'] not in ('text', 'json_schema')
@@ -204,28 +240,37 @@ def prepare_configuration_history(
     ):
       return None
     item = {'type': 'configuration_update', **change}
-    history.before.setdefault(visible[anchor], []).append(item)
+    history.updates_before_content.setdefault(
+        content_ids_by_event_id[update_before_event_id], []
+    ).append(item)
     history.update = Event(
         author=context.agent.name,
         invocation_id=context.invocation_id,
         branch=context.branch,
         isolation_scope=context.isolation_scope,
-        custom_metadata={_KEY: {'root': root, 'before': anchor, 'item': item}},
+        custom_metadata={
+            _KEY: {
+                'root': baseline_event_id,
+                'before': update_before_event_id,
+                'item': item,
+            }
+        },
     )
-    active_refs.update({key: history.update.id for key in change})
-  history.metadata['active'] = active_refs
-  _restore_baseline(kwargs, baseline, implicit_summary)
+    active_update_event_ids.update({key: history.update.id for key in change})
+  history.metadata['active'] = active_update_event_ids
+  _restore_baseline(api_kwargs, baseline, implicit_summary)
   return history
 
 
 def _restore_baseline(
-    kwargs: dict, baseline: dict, implicit_summary: bool
+    api_kwargs: dict, baseline: dict, implicit_summary: bool
 ) -> None:
+  """Restore original top-level effort and format, including omitted fields."""
   # Restore only update-managed fields. Independently configured options such
   # as text verbosity or a reasoning summary still belong to the caller.
   for key, (name, _) in _FIELDS.items():
     original = baseline.get(key, {})
-    section = dict(kwargs.get(key) or {})
+    section = dict(api_kwargs.get(key) or {})
     restore = [name]
     if key == 'reasoning' and implicit_summary:
       # ADK synthesizes a summary option alongside an explicit effort.
@@ -236,6 +281,6 @@ def _restore_baseline(
       else:
         section.pop(field_name, None)
     if section or key in baseline:
-      kwargs[key] = section
+      api_kwargs[key] = section
     else:
-      kwargs.pop(key, None)
+      api_kwargs.pop(key, None)

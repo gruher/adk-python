@@ -1161,7 +1161,7 @@ class OpenAIResponsesLlm(BaseLlm):
     client = self._openai_client
     history = None
     if (
-        llm_request._event_history
+        llm_request._get_history_context
         and str(getattr(client, 'base_url', '')).rstrip('/')
         == 'https://api.openai.com/v1'
     ):
@@ -1261,9 +1261,9 @@ class OpenAIResponsesLlm(BaseLlm):
     sanitizer = _CallIdSanitizer()
     for content in llm_request.contents or []:
       if history:
-        if id(content) in history.skip:
+        if id(content) in history.content_ids_to_skip:
           continue
-        input_items.extend(history.before.get(id(content), ()))
+        input_items.extend(history.updates_before_content.get(id(content), ()))
       input_items.extend(_content_to_response_input_items(content, sanitizer))
     return input_items
 
