@@ -126,8 +126,16 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
 
     agent = as_llm_agent(invocation_context)
     preserve_function_call_ids = False
+    content_by_event_id = None
     if hasattr(agent, 'canonical_model'):
       canonical_model = agent.canonical_model
+      if getattr(type(canonical_model), '_uses_event_history', False):
+        content_by_event_id = {}
+        llm_request._get_history_context = lambda: (
+            invocation_context,
+            content_by_event_id,
+        )
+
       if (
           isinstance(canonical_model, Gemini)
           and canonical_model.use_interactions_api
@@ -165,6 +173,7 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
           node_path=invocation_context.node_path,
           is_single_turn=is_single_turn,
           user_content=invocation_context.user_content,
+          content_by_event_id=content_by_event_id,
           include_thoughts_from_other_agents=include_thoughts_from_other_agents,
       )
     else:
@@ -179,6 +188,7 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
           node_path=invocation_context.node_path,
           is_single_turn=is_single_turn,
           user_content=invocation_context.user_content,
+          content_by_event_id=content_by_event_id,
           include_thoughts_from_other_agents=False,
       )
 
@@ -472,6 +482,7 @@ def _get_contents(
     events: list[Event],
     agent_name: str = '',
     *,
+    content_by_event_id: dict[str, types.Content] | None = None,
     preserve_function_call_ids: bool = False,
     isolation_scope: str | None = None,
     node_path: str | None = None,
@@ -487,6 +498,8 @@ def _get_contents(
     current_branch: The current branch of the agent.
     events: Events to process.
     agent_name: The name of the agent.
+    content_by_event_id: Optional mapping populated with saved event IDs
+      and their outgoing message objects.
     preserve_function_call_ids: Whether to preserve function call ids.
     isolation_scope: scope tag — when set, restricts events
       to those with matching ``event.isolation_scope`` (or unscoped).
@@ -645,6 +658,8 @@ def _get_contents(
               strip_client_function_call_ids=not preserve_function_call_ids,
           )
       )
+      if content_by_event_id is not None:
+        content_by_event_id[event.id] = contents[-1]
 
   # for scoped agents (task / single_turn), prepend a
   # synthetic user-role content built from the originating FC's args.
@@ -671,6 +686,7 @@ def _get_current_turn_contents(
     events: list[Event],
     agent_name: str = '',
     *,
+    content_by_event_id: dict[str, types.Content] | None = None,
     preserve_function_call_ids: bool = False,
     is_single_turn: bool = False,
     isolation_scope: str | None = None,
@@ -691,6 +707,8 @@ def _get_current_turn_contents(
   Args:
     current_branch: The current branch of the agent.
     events: A list of all session events.
+    content_by_event_id: Optional mapping populated with saved event IDs
+      and their outgoing message objects.
     agent_name: The name of the agent.
     preserve_function_call_ids: Whether to preserve function call ids.
     include_thoughts_from_other_agents: Whether to include thought parts from
@@ -751,6 +769,7 @@ def _get_current_turn_contents(
           current_branch,
           scoped_events[i:],
           agent_name,
+          content_by_event_id=content_by_event_id,
           preserve_function_call_ids=preserve_function_call_ids,
           isolation_scope=isolation_scope,
           node_path=node_path,

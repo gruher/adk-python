@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
 from typing import Any
 from typing import TYPE_CHECKING
@@ -34,6 +35,8 @@ from .cache_metadata import CacheMetadata
 if TYPE_CHECKING:
   from google.genai import Client
   from google.genai._api_client import BaseApiClient
+
+  from ..agents.invocation_context import InvocationContext
 
 
 def _is_transient_user_content(
@@ -132,6 +135,15 @@ class LlmRequest(BaseModel):
 
   Set only for models on the interactions API, which is the only path with a
   serving tier. `None` means the run asked for no tier, so the default applies.
+  """
+
+  _get_history_context: (
+      Callable[[], tuple[InvocationContext, dict[str, types.Content]]] | None
+  ) = PrivateAttr(default=None)
+  """Access to this run's context and its event-to-message mapping.
+
+  The mapping connects saved event IDs to the message objects in this
+  request, so adapters can place saved updates beside those messages.
   """
 
   _dynamic_instructions: list[str] = PrivateAttr(default_factory=list)
