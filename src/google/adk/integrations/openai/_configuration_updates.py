@@ -234,6 +234,7 @@ def prepare_configuration_history(
           tool_update_event_ids.append(event_id)
 
   new_tools = []
+  restricted_tool_choice = None
   if 'tools' in baseline:
     # Combine the original tools with earlier additions so we only introduce
     # tools the model has not already received.
@@ -242,19 +243,25 @@ def prepare_configuration_history(
       active_tools.update(
           {tool['name']: tool for tool in records[event_id]['item']['tools']}
       )
-    # If a tool was removed or redefined, use ordinary request parameters
-    # for this call, including reasoning and output settings.
+    # Replacing a definition under the same name still needs the ordinary
+    # request path. Removing a tool only changes which tools may be called.
     if 'tools' not in requested_settings:
       return None
     requested_by_name = {tool['name']: tool for tool in requested_tools}
     if any(
-        requested_by_name.get(name) != tool
-        for name, tool in active_tools.items()
+        name in active_tools and active_tools[name] != tool
+        for name, tool in requested_by_name.items()
     ):
       return None
     new_tools = [
         tool for tool in requested_tools if tool['name'] not in active_tools
     ]
+    if active_tools.keys() - requested_by_name.keys():
+      # Keep old definitions in place, but only let this call use the tools
+      # the application still provides. Rebuild this restriction on each call.
+      restricted_tool_choice = _restrict_tool_choice(
+          api_kwargs.get('tool_choice', 'auto'), list(requested_by_name)
+      )
 
   change = {}
   for key, (name, default) in _FIELDS.items():
@@ -316,8 +323,45 @@ def prepare_configuration_history(
     # Save references to the additions so later calls can find them without
     # copying every tool definition into each response's saved information.
     history.metadata['tool_updates'] = tool_update_event_ids
+  if restricted_tool_choice is not None:
+    api_kwargs['tool_choice'] = restricted_tool_choice
   _restore_baseline(api_kwargs, baseline, implicit_summary)
   return history
+
+
+def _restrict_tool_choice(
+    choice: str | dict[str, Any], tool_names: list[str]
+) -> str | dict[str, Any]:
+  """Limit this call to available tools while keeping the caller's choice rules."""
+  if choice == 'none':
+    return choice
+  if isinstance(choice, dict):
+    available = set(tool_names)
+    if choice.get('type') != 'allowed_tools':
+      if choice.get('type') == 'function' and choice['name'] not in available:
+        raise ValueError(
+            'tool_choice requires a function that is no longer available.'
+        )
+      return choice
+    # An explicit allowed list can be narrowed, but must never be widened.
+    allowed = [
+        tool
+        for tool in choice['tools']
+        if tool.get('type') == 'function' and tool.get('name') in available
+    ]
+    mode = choice['mode']
+  else:
+    allowed = [{'type': 'function', 'name': name} for name in tool_names]
+    mode = choice
+  if not allowed:
+    if mode == 'required':
+      raise ValueError(
+          'tool_choice requires a tool, but no allowed tools remain.'
+      )
+    # Old definitions remain in history even when the application removes all
+    # tools. Explicitly prevent calls to them on this request.
+    return 'none'
+  return {'type': 'allowed_tools', 'mode': mode, 'tools': allowed}
 
 
 def _restore_baseline(
