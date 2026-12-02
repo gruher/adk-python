@@ -190,9 +190,13 @@ def prepare_configuration_history(
   baseline = initial['baseline']
   history = ConfigurationHistory(context, {'root': baseline_event_id})
   active_update_event_ids = {}
+  # Tool additions build on one another. Keep every addition so a later
+  # call still knows about tools introduced several turns ago.
   tool_update_event_ids = []
   if parent_id:
     active_update_event_ids.update(previous.get('active', {}))
+    # OpenAI already has this response's additions. Read their saved records
+    # so we recognize those tools without sending the same items again.
     tool_update_event_ids.extend(previous.get('tool_updates', []))
     if any(
         ref not in records
