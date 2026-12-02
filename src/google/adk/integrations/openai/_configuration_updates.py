@@ -13,7 +13,13 @@
 # limitations under the License.
 
 
-"""Replay OpenAI settings changes and tool additions where they took effect."""
+"""Preserve the prompt prefix when OpenAI settings or tools change.
+
+Append configuration_update and additional_tools items instead of changing
+earlier settings or tool definitions. Use tool_choice.allowed_tools to limit
+which tools can be called without removing their definitions. This keeps
+earlier input eligible for prompt cache reuse.
+"""
 
 from __future__ import annotations
 
