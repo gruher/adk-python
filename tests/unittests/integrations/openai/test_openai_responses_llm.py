@@ -32,6 +32,7 @@ if not hasattr(types, 'AvatarConfig'):
   types.AvatarConfig = type('AvatarConfig', (BaseModel,), {})
 
 from google.adk.agents import Agent
+from google.adk.integrations.openai._configuration_updates import _restrict_tool_choice
 from google.adk.integrations.openai._openai_common import OpenAIGenerateContentConfig
 from google.adk.integrations.openai._openai_responses_llm import _content_to_response_input_items
 from google.adk.integrations.openai._openai_responses_llm import _file_data_part_to_response_content
@@ -45,6 +46,7 @@ from google.adk.integrations.openai._openai_responses_llm import AzureOpenAIResp
 from google.adk.integrations.openai._openai_responses_llm import OpenAIResponsesLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.runners import InMemoryRunner
+from google.adk.tools import FunctionTool
 from google.adk.utils._schema_utils import enforce_strict_openai_schema
 from openai import AsyncOpenAI
 from openai.types.responses import EasyInputMessageParam
@@ -2061,3 +2063,170 @@ async def test_configuration_updates_preserve_reasoning_and_schema(
       message('Go deeper'),
   ]
   assert third['input'] == [*second['input'], answer, less, message('Continue')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'remaining_tools',
+    [
+        ['read_document', 'search_documents'],
+        ['read_document'],
+        ['search_documents'],
+        [],
+    ],
+    ids=['keep-both', 'remove-added', 'remove-original', 'remove-all'],
+)
+async def test_tool_changes_preserve_original_tools_and_history(
+    remaining_tools,
+):
+  """Add a tool, then keep or remove tools without rewriting earlier input."""
+
+  def read_document() -> str:
+    """Read a document."""
+    return 'Document'
+
+  def search_documents() -> str:
+    """Search documents."""
+    return 'Results'
+
+  def configure(callback_context, llm_request):
+    if callback_context.user_content.parts[0].text == 'Search':
+      callback_context.state['search_enabled'] = True
+    tools = [read_document]
+    if callback_context.state.get('search_enabled'):
+      tools.append(search_documents)
+    # On the last turn, the application chooses which tools remain available.
+    if callback_context.user_content.parts[0].text == 'Continue':
+      tools = [tool for tool in tools if tool.__name__ in remaining_tools]
+    llm_request.append_tools([FunctionTool(tool) for tool in tools])
+
+  messages = ['Read', 'Search', 'Continue']
+  responses = mock.AsyncMock()
+  responses.create.side_effect = [
+      {
+          'id': f'resp_{i}',
+          'status': 'completed',
+          'output': [{
+              'type': 'message',
+              'content': [{'type': 'output_text', 'text': 'OK'}],
+          }],
+      }
+      for i in range(len(messages))
+  ]
+  client = mock.Mock(
+      spec=AsyncOpenAI,
+      responses=responses,
+      base_url='https://api.openai.com/v1/',
+  )
+  agent = Agent(
+      name='reader',
+      model=OpenAIResponsesLlm(model='gpt-6-astra', client=client),
+      before_model_callback=configure,
+  )
+  async with InMemoryRunner(agent=agent) as runner:
+    await runner.run_debug(messages, quiet=True)
+
+  first, second, third = [
+      call.kwargs for call in responses.create.await_args_list
+  ]
+  assert [tool['name'] for tool in first['tools']] == ['read_document']
+  assert second['tools'] == third['tools'] == first['tools']
+
+  def message(text):
+    return {
+        'type': 'message',
+        'role': 'user',
+        'content': [{'type': 'input_text', 'text': text}],
+    }
+
+  addition = {
+      'type': 'additional_tools',
+      'role': 'developer',
+      'tools': [{
+          'type': 'function',
+          'name': 'search_documents',
+          'description': 'Search documents.',
+          'parameters': {
+              'type': 'object',
+              'properties': {},
+          },
+          'strict': False,
+      }],
+  }
+  answer = {'type': 'message', 'role': 'assistant', 'content': 'OK'}
+  assert first['input'] == [message('Read')]
+  assert second['input'] == [
+      *first['input'],
+      answer,
+      addition,
+      message('Search'),
+  ]
+  assert third['input'] == [*second['input'], answer, message('Continue')]
+
+  if len(remaining_tools) == 2:
+    assert 'tool_choice' not in third
+  elif remaining_tools:
+    assert third['tool_choice'] == {
+        'type': 'allowed_tools',
+        'mode': 'auto',
+        'tools': [
+            {'type': 'function', 'name': name} for name in remaining_tools
+        ],
+    }
+  else:
+    assert third['tool_choice'] == 'none'
+
+
+@pytest.mark.parametrize(
+    'choice',
+    ['none', {'type': 'function', 'name': 'read_document'}],
+)
+def test_tool_removal_preserves_explicit_choice(choice):
+  """Removing other tools does not change a forced tool or a no-tools choice."""
+  assert _restrict_tool_choice(choice, ['read_document']) == choice
+
+
+@pytest.mark.parametrize(
+    'choice',
+    [
+        'required',
+        {
+            'type': 'allowed_tools',
+            'mode': 'required',
+            'tools': [
+                {'type': 'function', 'name': 'read_document'},
+                {'type': 'function', 'name': 'search_documents'},
+            ],
+        },
+    ],
+)
+def test_tool_removal_preserves_required_choice(choice):
+  """A required call stays required, with only the remaining tools allowed."""
+  assert _restrict_tool_choice(choice, ['read_document']) == {
+      'type': 'allowed_tools',
+      'mode': 'required',
+      'tools': [{'type': 'function', 'name': 'read_document'}],
+  }
+
+
+@pytest.mark.parametrize('mode', ['auto', 'required'])
+def test_tool_removal_does_not_widen_an_explicit_allowed_list(mode):
+  """A remaining tool is not enabled if the caller's allowed list excludes it."""
+  choice = {
+      'type': 'allowed_tools',
+      'mode': mode,
+      'tools': [{'type': 'function', 'name': 'search_documents'}],
+  }
+  if mode == 'required':
+    with pytest.raises(ValueError, match='no allowed tools remain'):
+      _restrict_tool_choice(choice, ['read_document'])
+  else:
+    assert _restrict_tool_choice(choice, ['read_document']) == 'none'
+
+
+def test_tool_removal_rejects_a_forced_removed_function():
+  """A forced function cannot stay callable after the application removes it."""
+  with pytest.raises(ValueError, match='no longer available'):
+    _restrict_tool_choice(
+        {'type': 'function', 'name': 'search_documents'}, ['read_document']
+    )
