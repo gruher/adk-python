@@ -51,11 +51,12 @@ class ConfigurationHistory:
   # messages in this call.
   updates_before_content: dict[int, list[dict]] = field(default_factory=dict)
   content_ids_to_skip: set[int] = field(default_factory=set)
+  # One call can both change settings and add tools, so it may need two records.
   updates: list[Event] = field(default_factory=list)
 
   async def commit(self, response: LlmResponse) -> None:
     """Save new updates and attach their history records after API success."""
-    # Save after success, then replay before the associated input event.
+    # Do not record changes from a failed API call.
     if response.error_code or not response.interaction_id:
       return
     for update in self.updates:
@@ -154,7 +155,8 @@ def prepare_configuration_history(
       key: api_kwargs[key] for key in _FIELDS if api_kwargs.get(key) is not None
   }
   requested_tools = api_kwargs.get('tools') or []
-  # None records an omitted tools parameter; older sessions have no tools key.
+  # Remember if the first call omitted tools entirely. Older sessions without
+  # saved tool information have no tools key, so we leave their behavior alone.
   if isinstance(requested_tools, list) and all(
       tool.get('type') == 'function' for tool in requested_tools
   ):
@@ -229,13 +231,15 @@ def prepare_configuration_history(
 
   new_tools = []
   if 'tools' in baseline:
+    # Combine the original tools with earlier additions so we only introduce
+    # tools the model has not already received.
     active_tools = {tool['name']: tool for tool in baseline['tools'] or []}
     for event_id in tool_update_event_ids:
       active_tools.update(
           {tool['name']: tool for tool in records[event_id]['item']['tools']}
       )
-    # Only additions are managed here. Removals and changed definitions keep
-    # the existing request path until allowed_tools support is added.
+    # If a tool was removed or redefined, use ordinary request parameters
+    # for this call, including reasoning and output settings.
     if 'tools' not in requested_settings:
       return None
     requested_by_name = {tool['name']: tool for tool in requested_tools}
@@ -282,6 +286,8 @@ def prepare_configuration_history(
       history.updates_before_content.setdefault(
           content_ids_by_event_id[update_before_event_id], []
       ).append(item)
+      # This record is saved after API success. Its 'before' field tells us
+      # where to put the item when rebuilding the next request's history.
       update = Event(
           author=context.agent.name,
           invocation_id=context.invocation_id,
@@ -303,6 +309,8 @@ def prepare_configuration_history(
         tool_update_event_ids.append(update.id)
   history.metadata['active'] = active_update_event_ids
   if tool_update_event_ids:
+    # Save references to the additions so later calls can find them without
+    # copying every tool definition into each response's saved information.
     history.metadata['tool_updates'] = tool_update_event_ids
   _restore_baseline(api_kwargs, baseline, implicit_summary)
   return history
@@ -312,6 +320,8 @@ def _restore_baseline(
     api_kwargs: dict, baseline: dict, implicit_summary: bool
 ) -> None:
   """Restore original top-level effort, format, and tools, including omissions."""
+  # Keep the original tools here so an addition does not rewrite the start
+  # of the model's context. New tools are carried in the conversation history.
   if 'tools' in baseline:
     if baseline['tools'] is None:
       api_kwargs.pop('tools', None)
