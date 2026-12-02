@@ -257,8 +257,8 @@ def prepare_configuration_history(
         tool for tool in requested_tools if tool['name'] not in active_tools
     ]
     if active_tools.keys() - requested_by_name.keys():
-      # Keep old definitions in place, but only let this call use the tools
-      # the application still provides. Rebuild this restriction on each call.
+      # If tools are removed from this call, use tool_choice.allowed_tools to
+      # allow only the requested tools while keeping earlier definitions intact.
       restricted_tool_choice = _restrict_tool_choice(
           api_kwargs.get('tool_choice', 'auto'), list(requested_by_name)
       )
